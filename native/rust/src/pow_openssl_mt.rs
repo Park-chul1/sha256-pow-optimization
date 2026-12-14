@@ -1,6 +1,6 @@
 use openssl::sha::Sha256;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::thread;
@@ -44,6 +44,71 @@ pub fn run_openssl_search_mt_with_progress(
     progress_interval: Option<u64>,
     report_every_sec: Option<f64>,
 ) -> SearchResult {
+    let out = search_core(
+        prefix,
+        k,
+        double_hash,
+        workers,
+        progress_interval,
+        report_every_sec,
+        u64::MAX,
+    );
+    let (nonce, digest) = out.found.expect("no result found");
+
+    SearchResult {
+        nonce,
+        digest_hex: to_hex(&digest),
+        tries: out.tries,
+        elapsed_sec: out.elapsed_sec,
+        hashes_per_sec: out.hashes_per_sec(),
+        double_hash,
+        k,
+        nonce_size: 8,
+        backend: "openssl_mt",
+        workers,
+        prefix_hex: Some(to_hex(prefix)),
+    }
+}
+
+/// Fixed-budget throughput measurement: every worker hashes exactly
+/// `tries_per_worker` nonces against an unreachable target (k = 256), so the
+/// result does not depend on how lucky the nonce search is.
+pub fn throughput_openssl_mt(
+    prefix: &[u8],
+    double_hash: bool,
+    workers: usize,
+    tries_per_worker: u64,
+) -> SearchOutcome {
+    search_core(prefix, 256, double_hash, workers, None, None, tries_per_worker)
+}
+
+pub struct SearchOutcome {
+    pub found: Option<(u64, [u8; 32])>,
+    pub tries: u64,
+    pub elapsed_sec: f64,
+    pub best_lz: u32,
+}
+
+impl SearchOutcome {
+    pub fn hashes_per_sec(&self) -> f64 {
+        if self.elapsed_sec > 0.0 {
+            self.tries as f64 / self.elapsed_sec
+        } else {
+            0.0
+        }
+    }
+}
+
+fn search_core(
+    prefix: &[u8],
+    k: u32,
+    double_hash: bool,
+    workers: usize,
+    progress_interval: Option<u64>,
+    report_every_sec: Option<f64>,
+    max_tries_per_worker: u64,
+) -> SearchOutcome {
+    let finished_workers = Arc::new(AtomicUsize::new(0));
     let found = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None::<(u64, [u8; 32])>));
     let prefix = Arc::new(prefix.to_vec());
@@ -59,13 +124,14 @@ pub fn run_openssl_search_mt_with_progress(
         let prefix = Arc::clone(&prefix);
         let total_tries = Arc::clone(&total_tries);
         let best_lz = Arc::clone(&best_lz);
+        let finished_workers = Arc::clone(&finished_workers);
 
         let handle = thread::spawn(move || {
             let mut nonce = tid as u64;
             let step = workers as u64;
             let mut local_tries = 0u64;
 
-            while !found.load(Ordering::Relaxed) {
+            while !found.load(Ordering::Relaxed) && local_tries < max_tries_per_worker {
                 local_tries += 1;
                 total_tries.fetch_add(1, Ordering::Relaxed);
 
@@ -121,6 +187,7 @@ pub fn run_openssl_search_mt_with_progress(
                 nonce = nonce.wrapping_add(step);
             }
 
+            finished_workers.fetch_add(1, Ordering::Release);
             local_tries
         });
 
@@ -129,7 +196,9 @@ pub fn run_openssl_search_mt_with_progress(
 
     if let Some(period_sec) = report_every_sec {
         if period_sec > 0.0 {
-            while !found.load(Ordering::Relaxed) {
+            while !found.load(Ordering::Relaxed)
+                && finished_workers.load(Ordering::Acquire) < workers
+            {
                 thread::sleep(Duration::from_secs_f64(period_sec));
                 let tries = total_tries.load(Ordering::Relaxed);
                 let elapsed = start.elapsed().as_secs_f64();
@@ -158,25 +227,12 @@ pub fn run_openssl_search_mt_with_progress(
 
     let elapsed = start.elapsed().as_secs_f64();
     let tries = total_tries.load(Ordering::Relaxed).max(joined_tries);
-    let hps = if elapsed > 0.0 {
-        tries as f64 / elapsed
-    } else {
-        0.0
-    };
+    let found = *result.lock().unwrap();
 
-    let (nonce, digest) = result.lock().unwrap().clone().expect("no result found");
-
-    SearchResult {
-        nonce,
-        digest_hex: to_hex(&digest),
+    SearchOutcome {
+        found,
         tries,
         elapsed_sec: elapsed,
-        hashes_per_sec: hps,
-        double_hash,
-        k,
-        nonce_size: 8,
-        backend: "openssl_mt",
-        workers,
-        prefix_hex: Some(to_hex(prefix.as_ref())),
+        best_lz: best_lz.load(Ordering::Relaxed),
     }
 }
