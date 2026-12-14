@@ -10,6 +10,10 @@ use crate::bits::{count_leading_zero_bits, has_leading_zero_bits, to_hex};
 use crate::progress::format_progress_line;
 use crate::result::SearchResult;
 
+/// How many hashes a worker does between flushes of its local counter to the
+/// shared `total_tries` atomic.
+const FLUSH_EVERY: u64 = 4096;
+
 fn sha256_once(prefix: &[u8], nonce: u64) -> [u8; 32] {
     let nonce_bytes = nonce.to_le_bytes();
 
@@ -130,10 +134,21 @@ fn search_core(
             let mut nonce = tid as u64;
             let step = workers as u64;
             let mut local_tries = 0u64;
+            // Hashes done since the last flush to the shared counter.
+            let mut pending = 0u64;
+            // Best leading-zero count seen by this thread.
+            let mut local_best = 0u32;
 
             while !found.load(Ordering::Relaxed) && local_tries < max_tries_per_worker {
                 local_tries += 1;
-                total_tries.fetch_add(1, Ordering::Relaxed);
+                pending += 1;
+                // Batch updates to the shared counter: one RMW per FLUSH_EVERY
+                // hashes instead of one per hash keeps the cache line from
+                // bouncing between cores.
+                if pending == FLUSH_EVERY {
+                    total_tries.fetch_add(pending, Ordering::Relaxed);
+                    pending = 0;
+                }
 
                 let digest = if double_hash {
                     sha256_double(&prefix, nonce)
@@ -142,17 +157,11 @@ fn search_core(
                 };
 
                 let lz = count_leading_zero_bits(&digest);
-                let mut current_best = best_lz.load(Ordering::Relaxed);
-                while lz > current_best {
-                    match best_lz.compare_exchange(
-                        current_best,
-                        lz,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(updated) => current_best = updated,
-                    }
+                // Touch the shared best only when this thread improves its own
+                // best (happens ~log2(tries) times per thread, not every hash).
+                if lz > local_best {
+                    local_best = lz;
+                    best_lz.fetch_max(lz, Ordering::Relaxed);
                 }
 
                 if has_leading_zero_bits(&digest, k) {
@@ -187,6 +196,8 @@ fn search_core(
                 nonce = nonce.wrapping_add(step);
             }
 
+            // Flush the remainder so the final total is exact.
+            total_tries.fetch_add(pending, Ordering::Relaxed);
             finished_workers.fetch_add(1, Ordering::Release);
             local_tries
         });
@@ -234,5 +245,38 @@ fn search_core(
         tries,
         elapsed_sec: elapsed,
         best_lz: best_lz.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openssl_mt_finds_valid_nonce_small_k() {
+        for workers in [1, 2, 4] {
+            for k in [1, 8, 12, 16] {
+                let r = run_openssl_search_mt(b"homework", k, false, workers);
+                let digest = sha256_once(b"homework", r.nonce);
+                assert!(has_leading_zero_bits(&digest, k));
+                assert_eq!(r.digest_hex, to_hex(&digest));
+            }
+        }
+    }
+
+    #[test]
+    fn openssl_mt_matches_pure_rust_digest() {
+        use sha2::{Digest, Sha256 as RSha};
+        let mut h = RSha::new();
+        h.update(b"homework");
+        h.update(42u64.to_le_bytes());
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(sha256_once(b"homework", 42), expected);
+    }
+
+    #[test]
+    fn openssl_mt_throughput_counts_exactly() {
+        let o = throughput_openssl_mt(b"homework", false, 3, 10_001);
+        assert_eq!(o.tries, 30_003);
     }
 }
