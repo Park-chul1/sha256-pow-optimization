@@ -39,9 +39,25 @@ pub fn count_leading_zero_bits(digest: &[u8]) -> u32 {
         if b == 0 {
             count += 8;
         } else {
-            count += b.leading_zeros() - 24;
+            // `b` is a u8, so leading_zeros() is already in 0..=8.
+            count += b.leading_zeros();
             break;
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_zero_bits() {
+        assert_eq!(count_leading_zero_bits(&[0xff, 0x00]), 0);
+        assert_eq!(count_leading_zero_bits(&[0x01, 0xff]), 7);
+        assert_eq!(count_leading_zero_bits(&[0x00, 0x10]), 11);
+        assert_eq!(count_leading_zero_bits(&[0x00; 32]), 256);
+        assert!(has_leading_zero_bits(&[0x00, 0x10], 11));
+        assert!(!has_leading_zero_bits(&[0x00, 0x10], 12));
+    }
 }

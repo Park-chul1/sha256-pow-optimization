@@ -91,3 +91,23 @@ pub fn run_openssl_search_with_progress(
         nonce = nonce.wrapping_add(1);
     }
 }
+
+/// Fixed-budget single-thread throughput: hashes exactly `tries` nonces with
+/// the same per-nonce work as the search loop (hash + leading-zero check
+/// against an unreachable k = 256 target). Returns (tries, elapsed_sec).
+pub fn throughput_openssl(prefix: &[u8], double_hash: bool, tries: u64) -> (u64, f64) {
+    let start = Instant::now();
+    let mut hits = 0u64;
+    for nonce in 0..tries {
+        let digest = if double_hash {
+            sha256_double(prefix, nonce)
+        } else {
+            sha256_once(prefix, nonce)
+        };
+        if has_leading_zero_bits(std::hint::black_box(&digest), 256) {
+            hits += 1;
+        }
+    }
+    std::hint::black_box(hits);
+    (tries, start.elapsed().as_secs_f64())
+}
